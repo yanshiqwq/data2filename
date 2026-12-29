@@ -29,3 +29,13 @@ jobs:
         run: cargo build --locked --all-targets
       - name: Test library and CLI
         run: cargo test --locked --all-targets
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install minimum supported Rust
+        uses: dtolnay/rust-toolchain@1.85.0
+      - name: Check minimum supported Rust
+        run: cargo check --locked --all-targets
+      - name: Test minimum supported Rust
+        run: cargo test --locked --all-targets
