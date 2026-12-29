@@ -121,6 +121,17 @@ struct KindScan {
 
 const SMALL_DECODE_BUFFER_LIMIT: u64 = 2 * 1024 * 1024;
 
+fn allocate_small_decode_buffer(data_blocks: u64) -> Option<Vec<u8>> {
+    let capacity = data_blocks
+        .checked_mul(BLOCK_BYTES as u64)
+        .filter(|capacity| *capacity <= SMALL_DECODE_BUFFER_LIMIT + BLOCK_BYTES as u64 - 1)
+        .and_then(|capacity| usize::try_from(capacity).ok())?;
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(capacity).ok()?;
+    buffer.resize(capacity, 0);
+    Some(buffer)
+}
+
 #[derive(Debug)]
 struct DirectoryScan {
     id: Option<String>,
@@ -128,7 +139,6 @@ struct DirectoryScan {
     metadata_payloads: Option<Vec<Option<Vec<u8>>>>,
     data: Option<KindScan>,
     data_last_payload_len: Option<usize>,
-    cache_small_data: bool,
     data_buffer: Option<Vec<u8>>,
     parity: Option<KindScan>,
     issues: Vec<String>,
@@ -699,7 +709,6 @@ fn scan_directory(path: &Path, cache_small_data: bool) -> Result<DirectoryScan> 
         metadata_payloads: None,
         data: None,
         data_last_payload_len: None,
-        cache_small_data,
         data_buffer: None,
         parity: None,
         issues: Vec::new(),
@@ -767,6 +776,7 @@ fn scan_directory(path: &Path, cache_small_data: bool) -> Result<DirectoryScan> 
             );
             continue;
         }
+        let should_cache_small_data = cache_small_data && scan.parity.is_none();
         let target = match block.kind {
             BlockKind::Metadata => &mut scan.metadata,
             BlockKind::Data => &mut scan.data,
@@ -783,6 +793,8 @@ fn scan_directory(path: &Path, cache_small_data: bool) -> Result<DirectoryScan> 
                     D2fError::Unsupported("metadata block count is too large".to_owned())
                 })?;
                 scan.metadata_payloads = Some(vec![None; count]);
+            } else if block.kind == BlockKind::Data && should_cache_small_data {
+                scan.data_buffer = allocate_small_decode_buffer(block.total);
             }
         }
         let fresh = {
@@ -826,59 +838,28 @@ fn scan_directory(path: &Path, cache_small_data: bool) -> Result<DirectoryScan> 
                 if fresh && block.sequence + 1 == block.total {
                     scan.data_last_payload_len = Some(payload_len);
                 }
-                if fresh && scan.cache_small_data {
-                    let mut should_copy = true;
-                    if scan.data_buffer.is_none() {
-                        let capacity =
-                            block
-                                .total
-                                .checked_mul(BLOCK_BYTES as u64)
-                                .filter(|capacity| {
-                                    *capacity <= SMALL_DECODE_BUFFER_LIMIT + BLOCK_BYTES as u64 - 1
-                                });
-                        match capacity.and_then(|capacity| usize::try_from(capacity).ok()) {
-                            Some(capacity) => {
-                                let mut buffer = Vec::new();
-                                if buffer.try_reserve_exact(capacity).is_err() {
-                                    scan.cache_small_data = false;
-                                    should_copy = false;
-                                } else {
-                                    buffer.resize(capacity, 0);
-                                    scan.data_buffer = Some(buffer);
-                                }
-                            }
-                            None => {
-                                scan.cache_small_data = false;
-                                should_copy = false;
-                            }
-                        }
-                    }
-                    if should_copy {
-                        let offset = block.sequence.checked_mul(BLOCK_BYTES as u64);
-                        let bounds = offset
-                            .and_then(|offset| usize::try_from(offset).ok())
-                            .and_then(|offset| {
-                                offset.checked_add(payload_len).map(|end| (offset, end))
-                            });
-                        if let Some((offset, end)) = bounds.filter(|(_, end)| {
-                            scan.data_buffer
-                                .as_ref()
-                                .is_some_and(|buffer| *end <= buffer.len())
-                        }) {
-                            scan.data_buffer
-                                .as_mut()
-                                .expect("small data buffer initialized")
-                                [offset..end]
-                                .copy_from_slice(&block.payload);
-                        } else {
-                            scan.cache_small_data = false;
-                            scan.data_buffer = None;
-                        }
+                if fresh && scan.data_buffer.is_some() {
+                    let bounds = block
+                        .sequence
+                        .checked_mul(BLOCK_BYTES as u64)
+                        .and_then(|offset| usize::try_from(offset).ok())
+                        .and_then(|offset| {
+                            offset.checked_add(payload_len).map(|end| (offset, end))
+                        });
+                    let copied = bounds.is_some_and(|(start, end)| {
+                        scan.data_buffer.as_mut().is_some_and(|buffer| {
+                            buffer.get_mut(start..end).is_some_and(|destination| {
+                                destination.copy_from_slice(&block.payload);
+                                true
+                            })
+                        })
+                    });
+                    if !copied {
+                        scan.data_buffer = None;
                     }
                 }
             }
             BlockKind::Parity => {
-                scan.cache_small_data = false;
                 scan.data_buffer = None;
                 if payload_len != BLOCK_BYTES {
                     push_scan_issue(
