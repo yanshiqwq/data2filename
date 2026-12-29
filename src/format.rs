@@ -16,6 +16,7 @@ const ID_CHARS: usize = 26;
 pub(crate) enum BlockKind {
     Metadata,
     Data,
+    Parity,
 }
 
 impl BlockKind {
@@ -23,8 +24,15 @@ impl BlockKind {
         match self {
             Self::Metadata => 'M',
             Self::Data => 'D',
+            Self::Parity => 'P',
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReedSolomonConfig {
+    pub data_shards: u16,
+    pub parity_shards: u16,
 }
 
 #[derive(Clone, Debug)]
@@ -40,8 +48,12 @@ pub(crate) struct ParsedBlock {
 pub(crate) struct Metadata {
     pub filename: String,
     pub original_size: u64,
+    pub stored_size: u64,
     pub data_blocks: u64,
     pub content_hash: [u8; 32],
+    pub stored_hash: Option<[u8; 32]>,
+    pub codec: u8,
+    pub reed_solomon: Option<ReedSolomonConfig>,
 }
 
 pub(crate) fn dataset_id(metadata: &[u8]) -> String {
@@ -141,6 +153,7 @@ pub(crate) fn parse_block_name(name: &str) -> Result<Option<ParsedBlock>> {
     let kind = match kind.expect("checked above") {
         "M" => BlockKind::Metadata,
         "D" => BlockKind::Data,
+        "P" => BlockKind::Parity,
         _ => {
             return Err(D2fError::InvalidDataset(format!(
                 "unknown block kind in {name:?}"
@@ -149,9 +162,10 @@ pub(crate) fn parse_block_name(name: &str) -> Result<Option<ParsedBlock>> {
     };
     let sequence = parse_fixed_decimal(sequence.expect("checked above"), "sequence", name)?;
     let total = parse_fixed_decimal(total.expect("checked above"), "total", name)?;
-    let max_total = match kind {
-        BlockKind::Metadata => MAX_METADATA_BLOCKS,
-        BlockKind::Data => MAX_BLOCKS,
+    let max_total = if kind == BlockKind::Metadata {
+        MAX_METADATA_BLOCKS
+    } else {
+        MAX_BLOCKS
     };
     if total == 0 || total > max_total || sequence >= total {
         return Err(D2fError::InvalidDataset(format!(
@@ -187,8 +201,12 @@ pub(crate) fn parse_block_name(name: &str) -> Result<Option<ParsedBlock>> {
 pub(crate) fn make_metadata(
     filename: &str,
     original_size: u64,
+    stored_size: u64,
     data_blocks: u64,
     content_hash: [u8; 32],
+    stored_hash: Option<[u8; 32]>,
+    codec: u8,
+    reed_solomon: Option<ReedSolomonConfig>,
 ) -> Result<Vec<u8>> {
     let filename_bytes = filename.as_bytes();
     if filename_bytes.is_empty()
@@ -200,24 +218,50 @@ pub(crate) fn make_metadata(
             "the UTF-8 basename is empty, too long, or contains a forbidden path byte".to_owned(),
         ));
     }
-    let expected_blocks = blocks_for_size(original_size)?;
+    if codec > 1 {
+        return Err(D2fError::Unsupported(format!(
+            "unsupported data codec {codec}"
+        )));
+    }
+    if (codec == 0 && (stored_size != original_size || stored_hash.is_some()))
+        || (codec == 1 && stored_hash.is_none())
+    {
+        return Err(D2fError::InvalidDataset(
+            "stored size or digest does not match the selected codec".to_owned(),
+        ));
+    }
+    let expected_blocks = blocks_for_size(stored_size)?;
     if data_blocks != expected_blocks {
         return Err(D2fError::InvalidDataset(
             "data block count does not match original size".to_owned(),
         ));
     }
+    if let Some(config) = reed_solomon {
+        parity_blocks(data_blocks, config)?;
+    }
     let name_len = u32::try_from(filename_bytes.len())
         .map_err(|_| D2fError::InvalidInput("the UTF-8 basename is too long".to_owned()))?;
-    let mut bytes = Vec::with_capacity(METADATA_FIXED_BYTES + filename_bytes.len());
+    let extension_bytes = usize::from(codec == 1) * 40 + if reed_solomon.is_some() { 4 } else { 0 };
+    let mut bytes =
+        Vec::with_capacity(METADATA_FIXED_BYTES + filename_bytes.len() + extension_bytes);
     bytes.extend_from_slice(b"D2FM");
     bytes.push(2);
-    bytes.push(0);
-    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    bytes.push(codec);
+    let flags = u16::from(reed_solomon.is_some());
+    bytes.extend_from_slice(&flags.to_le_bytes());
     bytes.extend_from_slice(&original_size.to_le_bytes());
     bytes.extend_from_slice(&data_blocks.to_le_bytes());
     bytes.extend_from_slice(&name_len.to_le_bytes());
     bytes.extend_from_slice(&content_hash);
     bytes.extend_from_slice(filename_bytes);
+    if codec == 1 {
+        bytes.extend_from_slice(&stored_size.to_le_bytes());
+        bytes.extend_from_slice(&stored_hash.expect("validated above"));
+    }
+    if let Some(config) = reed_solomon {
+        bytes.extend_from_slice(&config.data_shards.to_le_bytes());
+        bytes.extend_from_slice(&config.parity_shards.to_le_bytes());
+    }
     Ok(bytes)
 }
 
@@ -239,15 +283,16 @@ pub(crate) fn parse_metadata(bytes: &[u8]) -> Result<Metadata> {
             bytes[4]
         )));
     }
-    if bytes[5] != 0 {
+    let codec = bytes[5];
+    if codec > 1 {
         return Err(D2fError::Unsupported(format!(
-            "unsupported data codec {}",
-            bytes[5]
+            "unsupported data codec {codec}"
         )));
     }
-    if u16::from_le_bytes([bytes[6], bytes[7]]) != 0 {
+    let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
+    if flags & !1 != 0 {
         return Err(D2fError::Unsupported(
-            "unsupported nonzero metadata flags".to_owned(),
+            "unsupported metadata flags".to_owned(),
         ));
     }
     let original_size = u64::from_le_bytes(
@@ -265,22 +310,17 @@ pub(crate) fn parse_metadata(bytes: &[u8]) -> Result<Metadata> {
             .try_into()
             .expect("fixed metadata field has four bytes"),
     ) as usize;
-    let expected_len = METADATA_FIXED_BYTES
+    let name_end = METADATA_FIXED_BYTES
         .checked_add(name_len)
         .ok_or_else(|| D2fError::InvalidDataset("metadata length overflow".to_owned()))?;
-    if expected_len != bytes.len() {
+    if name_end > bytes.len() {
         return Err(D2fError::InvalidDataset(format!(
-            "metadata name length says {expected_len} bytes, found {}",
+            "metadata name length needs {name_end} bytes, found {}",
             bytes.len()
         )));
     }
-    let expected_blocks = blocks_for_size(original_size)?;
-    if data_blocks != expected_blocks {
-        return Err(D2fError::InvalidDataset(format!(
-            "metadata declares {data_blocks} data blocks for {original_size} bytes; expected {expected_blocks}"
-        )));
-    }
-    let name_bytes = &bytes[METADATA_FIXED_BYTES..];
+    blocks_for_size(original_size)?;
+    let name_bytes = &bytes[METADATA_FIXED_BYTES..name_end];
     if name_bytes.is_empty() || name_bytes.contains(&0) || name_bytes.contains(&b'/') {
         return Err(D2fError::InvalidDataset(
             "metadata basename is empty or contains a forbidden path byte".to_owned(),
@@ -291,12 +331,94 @@ pub(crate) fn parse_metadata(bytes: &[u8]) -> Result<Metadata> {
         .to_owned();
     let mut content_hash = [0_u8; 32];
     content_hash.copy_from_slice(&bytes[28..60]);
+    let mut cursor = name_end;
+    let (stored_size, stored_hash) = if codec == 1 {
+        let end = cursor
+            .checked_add(40)
+            .ok_or_else(|| D2fError::InvalidDataset("metadata length overflow".to_owned()))?;
+        if end > bytes.len() {
+            return Err(D2fError::InvalidDataset(
+                "compressed metadata trailer is truncated".to_owned(),
+            ));
+        }
+        let size = u64::from_le_bytes(
+            bytes[cursor..cursor + 8]
+                .try_into()
+                .expect("fixed stored-size field has eight bytes"),
+        );
+        let mut hash = [0_u8; 32];
+        hash.copy_from_slice(&bytes[cursor + 8..end]);
+        cursor = end;
+        (size, Some(hash))
+    } else {
+        (original_size, None)
+    };
+    let reed_solomon = if flags & 1 != 0 {
+        let end = cursor
+            .checked_add(4)
+            .ok_or_else(|| D2fError::InvalidDataset("metadata length overflow".to_owned()))?;
+        if end > bytes.len() {
+            return Err(D2fError::InvalidDataset(
+                "Reed-Solomon metadata trailer is truncated".to_owned(),
+            ));
+        }
+        let config = ReedSolomonConfig {
+            data_shards: u16::from_le_bytes([bytes[cursor], bytes[cursor + 1]]),
+            parity_shards: u16::from_le_bytes([bytes[cursor + 2], bytes[cursor + 3]]),
+        };
+        cursor = end;
+        Some(config)
+    } else {
+        None
+    };
+    if cursor != bytes.len() {
+        return Err(D2fError::InvalidDataset(format!(
+            "metadata has {} unexpected trailing bytes",
+            bytes.len() - cursor
+        )));
+    }
+    let expected_blocks = blocks_for_size(stored_size)?;
+    if data_blocks != expected_blocks {
+        return Err(D2fError::InvalidDataset(format!(
+            "metadata declares {data_blocks} data blocks for {stored_size} stored bytes; expected {expected_blocks}"
+        )));
+    }
+    if let Some(config) = reed_solomon {
+        parity_blocks(data_blocks, config)?;
+    }
     Ok(Metadata {
         filename,
         original_size,
+        stored_size,
         data_blocks,
         content_hash,
+        stored_hash,
+        codec,
+        reed_solomon,
     })
+}
+
+pub(crate) fn parity_blocks(data_blocks: u64, config: ReedSolomonConfig) -> Result<u64> {
+    if config.data_shards == 0
+        || config.parity_shards == 0
+        || u32::from(config.data_shards) + u32::from(config.parity_shards) > 255
+    {
+        return Err(D2fError::InvalidDataset(
+            "Reed-Solomon requires positive shard counts with k + m <= 255".to_owned(),
+        ));
+    }
+    let k = u64::from(config.data_shards);
+    let m = u64::from(config.parity_shards);
+    let stripes = data_blocks / k + u64::from(data_blocks % k != 0);
+    let parity = stripes
+        .checked_mul(m)
+        .ok_or_else(|| D2fError::Unsupported("parity block count overflow".to_owned()))?;
+    if parity > MAX_BLOCKS {
+        return Err(D2fError::Unsupported(format!(
+            "parity needs {parity} blocks; D2F2 supports at most {MAX_BLOCKS}"
+        )));
+    }
+    Ok(parity)
 }
 
 pub(crate) fn blocks_for_size(size: u64) -> Result<u64> {

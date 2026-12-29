@@ -1,5 +1,8 @@
-use clap::{Parser, Subcommand};
-use d2f::{Result, decode_dir, encode_file, inspect_dir};
+use clap::{Parser, Subcommand, ValueEnum};
+use d2f::{
+    CompressionMode, EncodeOptions, ReedSolomonConfig, Result, decode_dir,
+    encode_file_with_options, inspect_dir,
+};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -14,6 +17,11 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CompressionArg {
+    Adaptive,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Encode one regular file into a new directory of zero-byte files.
@@ -22,6 +30,15 @@ enum Command {
         output_dir: PathBuf,
         #[arg(long)]
         dry_run: bool,
+        /// Try zstd level 3 and use it only when the total zero-byte file count falls.
+        #[arg(long, conflicts_with = "compression")]
+        compress: bool,
+        /// Optional compression policy.
+        #[arg(long, value_enum)]
+        compression: Option<CompressionArg>,
+        /// Reed-Solomon data and parity shards, for example 8:2.
+        #[arg(long, value_parser = parse_redundancy)]
+        redundancy: Option<ReedSolomonConfig>,
     },
     /// Inspect one D2F2 data set using only its filenames.
     Inspect { directory: PathBuf },
@@ -42,14 +59,35 @@ fn run(cli: Cli) -> Result<()> {
             input,
             output_dir,
             dry_run,
+            compress,
+            compression,
+            redundancy,
         } => {
-            let summary = encode_file(&input, &output_dir, dry_run)?;
+            let summary = encode_file_with_options(
+                &input,
+                &output_dir,
+                EncodeOptions {
+                    dry_run,
+                    compression: if compress || compression.is_some() {
+                        CompressionMode::Adaptive
+                    } else {
+                        CompressionMode::Off
+                    },
+                    reed_solomon: redundancy,
+                },
+            )?;
             let rate = rate(summary.original_bytes, summary.elapsed);
             if summary.dry_run {
                 println!(
                     "Would encode {} bytes into {} zero-byte files.",
                     summary.original_bytes, summary.file_count
                 );
+                println!(
+                    "Stored bytes: {} ({})",
+                    summary.stored_bytes,
+                    if summary.codec == 1 { "zstd" } else { "raw" }
+                );
+                println!("Parity blocks: {}", summary.parity_blocks);
                 println!("Dataset ID: {}", summary.dataset_id);
                 println!("Output directory: {}", output_dir.display());
                 println!("Planning read: {}", duration(summary.elapsed));
@@ -59,6 +97,12 @@ fn run(cli: Cli) -> Result<()> {
                     "Encoded {} bytes into {} zero-byte files.",
                     summary.original_bytes, summary.file_count
                 );
+                println!(
+                    "Stored bytes: {} ({})",
+                    summary.stored_bytes,
+                    if summary.codec == 1 { "zstd" } else { "raw" }
+                );
+                println!("Parity blocks: {}", summary.parity_blocks);
                 println!("Dataset ID: {}", summary.dataset_id);
                 println!("Output directory: {}", output_dir.display());
                 println!("Elapsed: {}", duration(summary.elapsed));
@@ -78,8 +122,15 @@ fn run(cli: Cli) -> Result<()> {
             } else {
                 println!("Original size: unavailable (metadata incomplete or invalid)");
             }
+            if let Some(size) = inspection.stored_size {
+                println!("Stored size: {size} bytes");
+            }
             print_stats("Metadata", &inspection.metadata_blocks);
             print_stats("Data", &inspection.data_blocks);
+            print_stats("Parity", &inspection.parity_blocks);
+            if let Some(codec) = inspection.codec {
+                println!("Codec: {}", if codec == 1 { "zstd" } else { "raw" });
+            }
             if inspection.unrelated_entries > 0 {
                 println!(
                     "Unrelated directory entries: {}",
@@ -110,6 +161,31 @@ fn run(cli: Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn parse_redundancy(value: &str) -> std::result::Result<ReedSolomonConfig, String> {
+    let (k, m) = value
+        .split_once(':')
+        .ok_or_else(|| "expected K:M".to_owned())?;
+    if m.contains(':') {
+        return Err("expected K:M".to_owned());
+    }
+    let data_shards = k
+        .parse::<u16>()
+        .map_err(|_| "K must be an integer from 1 to 254".to_owned())?;
+    let parity_shards = m
+        .parse::<u16>()
+        .map_err(|_| "M must be an integer from 1 to 254".to_owned())?;
+    if data_shards == 0
+        || parity_shards == 0
+        || u32::from(data_shards) + u32::from(parity_shards) > 255
+    {
+        return Err("K and M must be positive and K + M must be at most 255".to_owned());
+    }
+    Ok(ReedSolomonConfig {
+        data_shards,
+        parity_shards,
+    })
 }
 
 fn print_stats(label: &str, stats: &d2f::BlockStats) {
