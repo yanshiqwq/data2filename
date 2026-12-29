@@ -1,0 +1,52 @@
+name: Platform Artifacts
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.label }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: Linux
+          - os: macos-latest
+            label: macOS
+          - os: windows-latest
+            label: Windows
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Fetch locked dependencies
+        run: cargo fetch --locked
+      - name: Build release CLI with optional codecs
+        run: cargo build --release --locked --features extensions
+      - name: Generate notices for this host and feature set
+        run: python scripts/generate-notices.py staging/notices --features extensions
+      - name: Stage and package CLI, GUI script, docs, and notices
+        run: python scripts/package_artifact.py --binary-dir target/release --notices-dir staging/notices --output-dir staging/out
+      - name: Verify archive, checksums, and unpacked CLI round trip
+        run: python tests/artifact_smoke.py staging/out
+      - name: Upload short-lived CI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: d2f-v2-${{ matrix.label }}
+          path: |
+            staging/out/*.zip
+            staging/out/*.zip.sha256
+          if-no-files-found: error
+          retention-days: 7

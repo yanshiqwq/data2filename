@@ -4,6 +4,10 @@ Data2Filename 2.0 is a Rust library and CLI that stores one file's bytes in a se
 
 ## Build and use
 
+### Downloaded platform bundle
+
+After extracting a CI artifact, the executable and `d2f_gui.py` are in the same directory. Run `./d2f encode input.bin ./box` on Linux or macOS, or `./d2f.exe encode input.bin box` in Windows PowerShell. Start the desktop window with `python3 d2f_gui.py` or `py d2f_gui.py`; Python 3 with Tk is required. Bundled CLIs include adaptive compression and Reed–Solomon support. Third-party and Rust notices are in `THIRD-PARTY-NOTICES/`.
+
 Use Rust 1.85 or newer:
 
     cargo build --release --locked
