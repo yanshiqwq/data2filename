@@ -4,6 +4,7 @@ Thumbs.db
 *.log
 *.tmp
 *.cache
+target/
 
 testfiles/
 releases/

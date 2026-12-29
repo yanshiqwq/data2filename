@@ -1,0 +1,23 @@
+[package]
+name = "d2f"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Store file data in portable zero-byte filenames and reconstruct it from the names alone"
+repository = "https://github.com/yanshiqwq/data2filename"
+
+[lib]
+name = "d2f"
+path = "src/lib.rs"
+
+[[bin]]
+name = "d2f"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = "1.8"
+clap = { version = "4.5", features = ["derive"] }
+data-encoding = "2.9"
+tempfile = "3.23"
+thiserror = "2.0"
+
