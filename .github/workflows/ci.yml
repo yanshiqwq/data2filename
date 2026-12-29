@@ -47,3 +47,17 @@ jobs:
         run: cargo test --locked --all-targets
       - name: Test optional codecs on minimum Rust
         run: cargo test --locked --all-targets --features extensions
+  gui-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install Tk and virtual display
+        run: sudo apt-get update && sudo apt-get install -y xvfb python3-tk
+      - name: Build CLI
+        run: cargo build --locked --features extensions
+      - name: Check Python syntax
+        run: /usr/bin/python3 -m py_compile gui/d2f_gui.py tests/gui_smoke.py
+      - name: Run real GUI button smoke test
+        run: xvfb-run -a /usr/bin/python3 tests/gui_smoke.py

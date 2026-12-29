@@ -32,6 +32,14 @@ Adaptive compression and 8+2 block parity can be combined:
 
 Feature switches are independent: `--features compression`, `--features parity`, or `--features extensions` for both. Builds without a required feature report an unsupported-format error.
 
+## Desktop front end
+
+The optional Tk interface calls the same CLI executable. Build the CLI, then launch:
+
+    python3 gui/d2f_gui.py --cli target/release/d2f
+
+On Windows, point `--cli` at `target/release/d2f.exe`. The window lets you choose a source, choose the parent directory and new box name, run a dry-run or encode, inspect a box, and decode to a path you choose. The result area shows the CLI output and states that decode leaves an existing destination untouched. Compression and parity are available when the selected CLI was built with the optional features.
+
 ## D2F2 limits
 
 Each filename is at most 200 ASCII bytes and carries up to 92 payload bytes. Eight decimal digits limit each block kind to 99,999,999 blocks. Raw data can carry up to 9,199,999,908 bytes (about 8.57 GiB); metadata is limited to 1 MiB. Parity counts and all multiplication are checked. The file-count limit is usually reached long before the byte limit becomes convenient: zero-byte files still use directory entries and filesystem metadata.
