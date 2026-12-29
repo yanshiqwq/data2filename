@@ -16,11 +16,25 @@ The output directory for encode must be new. Dry-run reads the source to calcula
 
 Inspect reports the dataset ID, original name and size when its metadata is complete, missing sequence ranges, duplicate sequences, and validation issues. It does not recurse into subdirectories or follow symlinks. The stored basename is for display only; it is never treated as an output path.
 
-If encode fails after it has created the new output directory, the CLI reports that the directory may be incomplete and leaves it in place. Inspect it before deciding whether to remove it. Decode does use a temporary file beside its destination; it removes that temporary output on failure and installs it only after verification.
+If encode fails after it has created the new output directory, the CLI reports that the directory may be incomplete and leaves it in place. Inspect it before deciding whether to remove it. Decode stages stored data beside its destination and uses a temporary parity spool when needed; compressed sets also get a temporary decompressed output. These files are removed on failure, and the destination is installed only after verification.
+
+## Optional compression and redundancy
+
+Build the optional zstd and Reed–Solomon features with:
+
+    cargo build --release --locked --features extensions
+
+Adaptive compression and 8+2 block parity can be combined:
+
+    cargo run --release --locked --features extensions -- encode large.bin ./box --compress --redundancy 8:2
+
+`--compress` streams a zstd level 3 candidate and selects it only when the complete metadata, data, and parity output uses fewer names than raw encoding. A dry-run sends the candidate through a counting and hashing sink and does not create a temporary file. A real compression run uses a temporary compressed spool while encoding. `--redundancy K:M` writes M parity names for each K data names. Decode can recover up to M missing data or parity names in each stripe. Inspect still reports missing names; decode checks whether each stripe can be recovered and verifies every present parity block. Compressed data includes a stored-byte digest in metadata and is decompressed with a 128 MiB maximum zstd window and the recorded original-length limit.
+
+Feature switches are independent: `--features compression`, `--features parity`, or `--features extensions` for both. Builds without a required feature report an unsupported-format error.
 
 ## D2F2 limits
 
-Each filename is at most 200 ASCII bytes and carries up to 92 payload bytes. Eight decimal digits limit a data set to 99,999,999 data blocks, or 9,199,999,908 original bytes (about 8.57 GiB). Metadata is limited to 1 MiB. The file-count limit is usually reached long before the byte limit becomes convenient: zero-byte files still use directory entries and filesystem metadata. Core D2F2 stores raw bytes; compression and redundancy are separate extensions.
+Each filename is at most 200 ASCII bytes and carries up to 92 payload bytes. Eight decimal digits limit each block kind to 99,999,999 blocks. Raw data can carry up to 9,199,999,908 bytes (about 8.57 GiB); metadata is limited to 1 MiB. Parity counts and all multiplication are checked. The file-count limit is usually reached long before the byte limit becomes convenient: zero-byte files still use directory entries and filesystem metadata.
 
 See the [D2F2 format and fixed vector](FORMAT.md), [dependency and design research](docs/RESEARCH.md), and [the original 2.0 issue](https://github.com/yanshiqwq/data2filename/issues/2).
 
@@ -30,14 +44,19 @@ Run the library and actual CLI checks with:
 
     cargo fmt --all -- --check
     cargo test --locked --all-targets
+    cargo test --locked --all-targets --features extensions
 
-The CLI test encodes 102 pseudorandom data blocks, copies only their filenames, and decodes the new directory. It also covers empty and boundary-sized files, missing blocks, duplicate sequences, valid-Base32 filename tampering, mixed datasets, no-overwrite behavior, and a Unix directory symlink.
+The core CLI test encodes 102 pseudorandom data blocks, copies only their filenames, and decodes the new directory. It also covers empty and boundary-sized files, missing blocks, duplicate sequences, valid-Base32 filename tampering, mixed datasets, no-overwrite behavior, and a Unix directory symlink. Extension tests exercise actual CLI compression and parity recovery, parity tampering, unrecoverable stripes, adaptive raw fallback, and a dry-run with no writable temp directory.
 
 To repeat a small end-to-end measurement after building the release binary:
 
     python3 scripts/smoke_benchmark.py target/release/d2f --size-mib 1
+    python3 scripts/smoke_benchmark.py target/release/d2f --size-mib 1 --compress --redundancy 8:2
+    python3 scripts/smoke_benchmark.py target/release/d2f --size-mib 1 --compress --redundancy 8:2 --pattern repeated
 
 One run in this workspace used Debian 13 x86_64 on an AMD EPYC 9V74 and Rust 1.101.0. A deterministic 1 MiB pseudorandom file produced 11,399 zero-byte files; the CLI measured encode at 1.308 s (0.76 MiB/s) and decode at 0.379 s (2.64 MiB/s). Wall time including process startup was 1.698 s end to end (0.59 MiB/s). Repeated runs on this shared overlay filesystem varied, so these are one observed run rather than a hardware-independent promise.
+
+The optional codec build on the same workspace encoded a 1 MiB repeated-byte sample with `--compress --redundancy 8:2` into 5 zero-byte files (50 stored bytes, 2 parity blocks). One run measured 0.011 s encode, 0.014 s decode, and 0.025 s end to end including process startup (39.85 MiB/s). These results measure highly compressible input; they do not predict random-input compression. Tiny-file-count results vary with process startup and shared-host load.
 
 ## 2021 archive
 

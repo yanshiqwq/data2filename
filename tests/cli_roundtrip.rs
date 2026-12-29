@@ -221,6 +221,32 @@ fn actual_cli_handles_empty_and_chunk_boundary_inputs() {
     }
 }
 
+#[cfg(not(feature = "compression"))]
+#[test]
+fn optional_compression_is_explicitly_unsupported_without_its_feature() {
+    let temp = tempdir().expect("temporary test root");
+    let input = temp.path().join("sample.bin");
+    fs::write(&input, b"sample").expect("write sample");
+    let output = temp.path().join("box");
+    let result = call_paths(&["encode"], &[&input, &output], &["--compress"]);
+    assert!(!result.status.success());
+    assert!(stderr(&result).contains("unavailable"));
+    assert!(!output.exists());
+}
+
+#[cfg(not(feature = "parity"))]
+#[test]
+fn optional_parity_is_explicitly_unsupported_without_its_feature() {
+    let temp = tempdir().expect("temporary test root");
+    let input = temp.path().join("sample.bin");
+    fs::write(&input, b"sample").expect("write sample");
+    let output = temp.path().join("box");
+    let result = call_paths(&["encode"], &[&input, &output], &["--redundancy", "4:2"]);
+    assert!(!result.status.success());
+    assert!(stderr(&result).contains("unavailable"));
+    assert!(!output.exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn input_directory_symlink_with_trailing_separator_is_rejected() {

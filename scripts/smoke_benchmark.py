@@ -23,6 +23,9 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("d2f", type=pathlib.Path, help="path to the built d2f executable")
     parser.add_argument("--size-mib", type=int, default=1)
+    parser.add_argument("--compress", action="store_true", help="request adaptive zstd compression")
+    parser.add_argument("--redundancy", help="optional K:M Reed-Solomon parity, e.g. 8:2")
+    parser.add_argument("--pattern", choices=["random", "repeated"], default="random")
     args = parser.parse_args()
     executable = args.d2f.resolve()
     if not executable.is_file():
@@ -36,10 +39,15 @@ def main():
         source = root / f"sample_{args.size_mib}MiB.binary"
         box = root / "box"
         restored = root / "restored.binary"
-        source.write_bytes(sample_bytes(size))
+        source.write_bytes(sample_bytes(size) if args.pattern == "random" else b"A" * size)
+        encode_args = [executable, "encode", source, box]
+        if args.compress:
+            encode_args.append("--compress")
+        if args.redundancy:
+            encode_args.extend(["--redundancy", args.redundancy])
 
         started = time.perf_counter()
-        subprocess.run([executable, "encode", source, box], check=True)
+        subprocess.run(encode_args, check=True)
         encode_seconds = time.perf_counter() - started
         encoded_files = list(box.iterdir())
         if not encoded_files or any(entry.stat().st_size != 0 for entry in encoded_files):
@@ -53,6 +61,9 @@ def main():
 
         print(f"sample_bytes={size}")
         print(f"zero_byte_files={len(encoded_files)}")
+        print(f"compression_requested={args.compress}")
+        print(f"redundancy={args.redundancy or 'off'}")
+        print(f"pattern={args.pattern}")
         print(f"encode_wall_seconds={encode_seconds:.3f}")
         print(f"decode_wall_seconds={decode_seconds:.3f}")
         print(f"end_to_end_wall_seconds={encode_seconds + decode_seconds:.3f}")

@@ -2,17 +2,34 @@ mod format;
 
 use format::{
     BLOCK_BYTES, BlockKind, MAX_BLOCKS, MAX_METADATA_BLOCKS, Metadata, blocks_for_size, dataset_id,
-    encode_block_name, make_metadata, parse_block_name, parse_metadata,
+    encode_block_name, make_metadata, parity_blocks, parse_block_name, parse_metadata,
 };
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
+#[cfg(feature = "compression")]
+use std::io::BufRead;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, tempfile};
 use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, D2fError>;
+pub use format::ReedSolomonConfig;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CompressionMode {
+    #[default]
+    Off,
+    Adaptive,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EncodeOptions {
+    pub dry_run: bool,
+    pub compression: CompressionMode,
+    pub reed_solomon: Option<ReedSolomonConfig>,
+}
 
 #[derive(Debug, Error)]
 pub enum D2fError {
@@ -43,7 +60,10 @@ pub enum D2fError {
 #[derive(Clone, Debug)]
 pub struct EncodeSummary {
     pub original_bytes: u64,
+    pub stored_bytes: u64,
     pub file_count: u64,
+    pub parity_blocks: u64,
+    pub codec: u8,
     pub elapsed: Duration,
     pub dry_run: bool,
     pub dataset_id: String,
@@ -71,8 +91,11 @@ pub struct Inspection {
     pub dataset_id: String,
     pub metadata_blocks: BlockStats,
     pub data_blocks: BlockStats,
+    pub parity_blocks: BlockStats,
     pub original_name: Option<String>,
     pub original_size: Option<u64>,
+    pub stored_size: Option<u64>,
+    pub codec: Option<u8>,
     pub unrelated_entries: u64,
     pub issues: Vec<String>,
 }
@@ -84,6 +107,8 @@ impl Inspection {
             && self.data_blocks.missing == Some(0)
             && self.metadata_blocks.duplicates == 0
             && self.data_blocks.duplicates == 0
+            && self.parity_blocks.missing == Some(0)
+            && self.parity_blocks.duplicates == 0
     }
 }
 
@@ -99,6 +124,7 @@ struct DirectoryScan {
     id: Option<String>,
     metadata: Option<KindScan>,
     data: Option<KindScan>,
+    parity: Option<KindScan>,
     issues: Vec<String>,
     omitted_issues: u64,
     unrelated_entries: u64,
@@ -228,6 +254,21 @@ fn push_scan_issue(scan: &mut DirectoryScan, issue: impl Into<String>) {
 }
 
 pub fn encode_file(input: &Path, output_dir: &Path, dry_run: bool) -> Result<EncodeSummary> {
+    encode_file_with_options(
+        input,
+        output_dir,
+        EncodeOptions {
+            dry_run,
+            ..EncodeOptions::default()
+        },
+    )
+}
+
+pub fn encode_file_with_options(
+    input: &Path,
+    output_dir: &Path,
+    options: EncodeOptions,
+) -> Result<EncodeSummary> {
     let started = Instant::now();
     let source_metadata = fs::symlink_metadata(input)
         .map_err(|error| io_error(format!("cannot inspect {}", input.display()), error))?;
@@ -241,39 +282,96 @@ pub fn encode_file(input: &Path, output_dir: &Path, dry_run: bool) -> Result<Enc
         D2fError::InvalidInput("source basename must be valid UTF-8 on this platform".to_owned())
     })?;
     let (original_bytes, content_hash) = hash_file(input)?;
-    let data_blocks = blocks_for_size(original_bytes)?;
-    let metadata = make_metadata(filename, original_bytes, data_blocks, content_hash)?;
-    let id = dataset_id(&metadata);
-    let metadata_blocks = metadata.len().div_ceil(BLOCK_BYTES);
-    if metadata_blocks as u64 > MAX_METADATA_BLOCKS {
+    if options.reed_solomon.is_some() {
+        #[cfg(not(feature = "parity"))]
         return Err(D2fError::Unsupported(
-            "metadata needs more blocks than D2F2 supports".to_owned(),
+            "Reed-Solomon parity is unavailable; rebuild with --features parity".to_owned(),
         ));
     }
-    let file_count = data_blocks
-        .checked_add(metadata_blocks as u64)
-        .ok_or_else(|| D2fError::Unsupported("encoded file count overflow".to_owned()))?;
-    if dry_run {
+    let raw = encoding_plan(
+        filename,
+        original_bytes,
+        original_bytes,
+        content_hash,
+        None,
+        0,
+        options.reed_solomon,
+    )?;
+    let (_selected_temp, codec, stored_size, stored_hash, plan) =
+        if options.compression == CompressionMode::Adaptive {
+            #[cfg(feature = "compression")]
+            {
+                let (candidate, compressed_size, compressed_hash) =
+                    compress_source(input, original_bytes, content_hash, options.dry_run)?;
+                let compressed = encoding_plan(
+                    filename,
+                    original_bytes,
+                    compressed_size,
+                    content_hash,
+                    Some(compressed_hash),
+                    1,
+                    options.reed_solomon,
+                )?;
+                if compressed.file_count < raw.file_count {
+                    (
+                        candidate,
+                        1,
+                        compressed_size,
+                        Some(compressed_hash),
+                        compressed,
+                    )
+                } else {
+                    (None, 0, original_bytes, None, raw)
+                }
+            }
+            #[cfg(not(feature = "compression"))]
+            {
+                return Err(D2fError::Unsupported(
+                    "adaptive compression is unavailable; rebuild with --features compression"
+                        .to_owned(),
+                ));
+            }
+        } else {
+            (
+                None::<NamedTempFile>,
+                0_u8,
+                original_bytes,
+                None::<[u8; 32]>,
+                raw,
+            )
+        };
+    if options.dry_run {
         return Ok(EncodeSummary {
             original_bytes,
-            file_count,
+            stored_bytes: stored_size,
+            file_count: plan.file_count,
+            parity_blocks: plan.parity_count,
+            codec,
             elapsed: started.elapsed(),
             dry_run: true,
-            dataset_id: id,
+            dataset_id: plan.id.clone(),
         });
     }
 
     fs::create_dir(output_dir)
         .map_err(|error| io_error(format!("cannot create {}", output_dir.display()), error))?;
+    let mut stored_source = match _selected_temp.as_ref() {
+        Some(file) => file
+            .reopen()
+            .map_err(|error| io_error("cannot reopen compressed candidate", error))?,
+        None => File::open(input)
+            .map_err(|error| io_error(format!("cannot reopen {}", input.display()), error))?,
+    };
     let result = write_encoded_files(
-        input,
+        &mut stored_source,
         output_dir,
-        &id,
-        &metadata,
-        metadata_blocks,
-        data_blocks,
-        original_bytes,
-        content_hash,
+        &plan.id,
+        &plan.metadata,
+        plan.metadata_blocks,
+        plan.data_blocks,
+        stored_size,
+        stored_hash.unwrap_or(content_hash),
+        options.reed_solomon,
     );
     if let Err(error) = result {
         return Err(D2fError::EncodeFailed {
@@ -283,11 +381,152 @@ pub fn encode_file(input: &Path, output_dir: &Path, dry_run: bool) -> Result<Enc
     }
     Ok(EncodeSummary {
         original_bytes,
-        file_count,
+        stored_bytes: stored_size,
+        file_count: plan.file_count,
+        parity_blocks: plan.parity_count,
+        codec,
         elapsed: started.elapsed(),
         dry_run: false,
-        dataset_id: id,
+        dataset_id: plan.id,
     })
+}
+
+struct EncodingPlan {
+    metadata: Vec<u8>,
+    id: String,
+    data_blocks: u64,
+    parity_count: u64,
+    file_count: u64,
+    metadata_blocks: usize,
+}
+
+fn encoding_plan(
+    filename: &str,
+    original_size: u64,
+    stored_size: u64,
+    content_hash: [u8; 32],
+    stored_hash: Option<[u8; 32]>,
+    codec: u8,
+    reed_solomon: Option<ReedSolomonConfig>,
+) -> Result<EncodingPlan> {
+    let data_blocks = blocks_for_size(stored_size)?;
+    let parity_count = match reed_solomon {
+        Some(config) => parity_blocks(data_blocks, config)?,
+        None => 0,
+    };
+    let metadata = make_metadata(
+        filename,
+        original_size,
+        stored_size,
+        data_blocks,
+        content_hash,
+        stored_hash,
+        codec,
+        reed_solomon,
+    )?;
+    let id = dataset_id(&metadata);
+    let metadata_blocks = metadata.len().div_ceil(BLOCK_BYTES);
+    if metadata_blocks as u64 > MAX_METADATA_BLOCKS {
+        return Err(D2fError::Unsupported(
+            "metadata needs more blocks than D2F2 supports".to_owned(),
+        ));
+    }
+    let file_count = data_blocks
+        .checked_add(parity_count)
+        .and_then(|count| count.checked_add(metadata_blocks as u64))
+        .ok_or_else(|| D2fError::Unsupported("encoded file count overflow".to_owned()))?;
+    Ok(EncodingPlan {
+        metadata,
+        id,
+        data_blocks,
+        parity_count,
+        file_count,
+        metadata_blocks,
+    })
+}
+
+#[cfg(feature = "compression")]
+fn compress_source(
+    input: &Path,
+    original_size: u64,
+    expected_hash: [u8; 32],
+    dry_run: bool,
+) -> Result<(Option<NamedTempFile>, u64, [u8; 32])> {
+    let mut source = File::open(input)
+        .map_err(|error| io_error(format!("cannot open {}", input.display()), error))?;
+    let mut candidate = if dry_run {
+        None
+    } else {
+        Some(
+            NamedTempFile::new()
+                .map_err(|error| io_error("cannot create compressed candidate", error))?,
+        )
+    };
+    let mut measured = CountingHashWriter::default();
+    let writer: &mut dyn Write = match candidate.as_mut() {
+        Some(file) => file.as_file_mut(),
+        None => &mut measured,
+    };
+    let mut encoder = zstd::stream::write::Encoder::new(writer, 3)
+        .map_err(|error| io_error("cannot start zstd compression", error))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut size = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = source
+            .read(&mut buffer)
+            .map_err(|error| io_error("cannot read source during compression", error))?;
+        if read == 0 {
+            break;
+        }
+        size = size
+            .checked_add(read as u64)
+            .ok_or_else(|| D2fError::Unsupported("input size overflow".to_owned()))?;
+        hasher.update(&buffer[..read]);
+        encoder
+            .write_all(&buffer[..read])
+            .map_err(|error| io_error("cannot write compressed candidate", error))?;
+    }
+    encoder
+        .finish()
+        .map_err(|error| io_error("cannot finish zstd compression", error))?;
+    if size != original_size || hasher.finalize().as_bytes() != &expected_hash {
+        return Err(D2fError::Integrity(
+            "source changed while it was being compressed".to_owned(),
+        ));
+    }
+    if let Some(file) = candidate.as_mut() {
+        file.as_file_mut()
+            .flush()
+            .map_err(|error| io_error("cannot flush compressed candidate", error))?;
+        let (size, digest) = hash_file(file.path())?;
+        Ok((candidate, size, digest))
+    } else {
+        Ok((None, measured.count, *measured.hasher.finalize().as_bytes()))
+    }
+}
+
+#[cfg(feature = "compression")]
+#[derive(Default)]
+struct CountingHashWriter {
+    count: u64,
+    hasher: blake3::Hasher,
+}
+
+#[cfg(feature = "compression")]
+impl Write for CountingHashWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.count = self
+            .count
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| io::Error::other("compressed size overflow"))?;
+        self.hasher.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn hash_file(path: &Path) -> Result<(u64, [u8; 32])> {
@@ -323,14 +562,15 @@ fn create_empty_file(output_dir: &Path, name: &str) -> Result<()> {
 }
 
 fn write_encoded_files(
-    input: &Path,
+    source: &mut File,
     output_dir: &Path,
     id: &str,
     metadata: &[u8],
     metadata_blocks: usize,
     data_blocks: u64,
-    original_size: u64,
+    stored_size: u64,
     expected_hash: [u8; 32],
+    reed_solomon: Option<ReedSolomonConfig>,
 ) -> Result<()> {
     for (index, chunk) in metadata.chunks(BLOCK_BYTES).enumerate() {
         let name = encode_block_name(
@@ -343,19 +583,80 @@ fn write_encoded_files(
         create_empty_file(output_dir, &name)?;
     }
 
-    let result = (|| -> Result<()> {
-        let mut source = File::open(input)
-            .map_err(|error| io_error(format!("cannot reopen {}", input.display()), error))?;
-        let mut second_hash = blake3::Hasher::new();
-        let mut second_size = 0_u64;
-        let mut buffer = [0_u8; BLOCK_BYTES];
+    let mut second_hash = blake3::Hasher::new();
+    let mut second_size = 0_u64;
+    let mut buffer = [0_u8; BLOCK_BYTES];
+    if let Some(config) = reed_solomon {
+        #[cfg(feature = "parity")]
+        {
+            let k = usize::from(config.data_shards);
+            let m = usize::from(config.parity_shards);
+            let codec =
+                reed_solomon_erasure::galois_8::ReedSolomon::new(k, m).map_err(|error| {
+                    D2fError::InvalidInput(format!("invalid Reed-Solomon parameters: {error}"))
+                })?;
+            let stripes = data_blocks.div_ceil(k as u64);
+            for stripe in 0..stripes {
+                let mut shards = vec![vec![0_u8; BLOCK_BYTES]; k + m];
+                for (slot, shard) in shards.iter_mut().take(k).enumerate() {
+                    let index = stripe * k as u64 + slot as u64;
+                    if index >= data_blocks {
+                        continue;
+                    }
+                    let offset = index * BLOCK_BYTES as u64;
+                    let length = (stored_size - offset).min(BLOCK_BYTES as u64) as usize;
+                    source.read_exact(&mut shard[..length]).map_err(|error| {
+                        io_error(
+                            "stored source changed or became unreadable during encode",
+                            error,
+                        )
+                    })?;
+                    second_hash.update(&shard[..length]);
+                    second_size += length as u64;
+                    let name = encode_block_name(
+                        id,
+                        BlockKind::Data,
+                        index,
+                        data_blocks,
+                        &shard[..length],
+                    )?;
+                    create_empty_file(output_dir, &name)?;
+                }
+                codec.encode(&mut shards).map_err(|error| {
+                    D2fError::Integrity(format!("cannot generate parity: {error}"))
+                })?;
+                for shard in 0..m {
+                    let sequence = stripe * m as u64 + shard as u64;
+                    let total = stripes * m as u64;
+                    let name = encode_block_name(
+                        id,
+                        BlockKind::Parity,
+                        sequence,
+                        total,
+                        &shards[k + shard],
+                    )?;
+                    create_empty_file(output_dir, &name)?;
+                }
+            }
+        }
+        #[cfg(not(feature = "parity"))]
+        {
+            let _ = config;
+            return Err(D2fError::Unsupported(
+                "Reed-Solomon parity is unavailable; rebuild with --features parity".to_owned(),
+            ));
+        }
+    } else {
         for index in 0..data_blocks {
             let offset = index
                 .checked_mul(BLOCK_BYTES as u64)
                 .ok_or_else(|| D2fError::Unsupported("input offset overflow".to_owned()))?;
-            let length = (original_size - offset).min(BLOCK_BYTES as u64) as usize;
+            let length = (stored_size - offset).min(BLOCK_BYTES as u64) as usize;
             source.read_exact(&mut buffer[..length]).map_err(|error| {
-                io_error("source changed or became unreadable during encode", error)
+                io_error(
+                    "stored source changed or became unreadable during encode",
+                    error,
+                )
             })?;
             second_hash.update(&buffer[..length]);
             second_size += length as u64;
@@ -363,24 +664,23 @@ fn write_encoded_files(
                 encode_block_name(id, BlockKind::Data, index, data_blocks, &buffer[..length])?;
             create_empty_file(output_dir, &name)?;
         }
-        let mut extra = [0_u8; 1];
-        if source
-            .read(&mut extra)
-            .map_err(|error| io_error("cannot check source length after encode", error))?
-            != 0
-        {
-            return Err(D2fError::Integrity(
-                "source grew while it was being encoded".to_owned(),
-            ));
-        }
-        if second_size != original_size || second_hash.finalize().as_bytes() != &expected_hash {
-            return Err(D2fError::Integrity(
-                "source changed while it was being encoded".to_owned(),
-            ));
-        }
-        Ok(())
-    })();
-    result
+    }
+    let mut extra = [0_u8; 1];
+    if source
+        .read(&mut extra)
+        .map_err(|error| io_error("cannot check stored source length after encode", error))?
+        != 0
+    {
+        return Err(D2fError::Integrity(
+            "stored source grew while it was being encoded".to_owned(),
+        ));
+    }
+    if second_size != stored_size || second_hash.finalize().as_bytes() != &expected_hash {
+        return Err(D2fError::Integrity(
+            "stored source changed while it was being encoded".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn scan_directory(path: &Path) -> Result<DirectoryScan> {
@@ -389,6 +689,7 @@ fn scan_directory(path: &Path) -> Result<DirectoryScan> {
         id: None,
         metadata: None,
         data: None,
+        parity: None,
         issues: Vec::new(),
         omitted_issues: 0,
         unrelated_entries: 0,
@@ -441,6 +742,7 @@ fn scan_directory(path: &Path) -> Result<DirectoryScan> {
         let existing_total = match block.kind {
             BlockKind::Metadata => scan.metadata.as_ref().map(|kind| kind.total),
             BlockKind::Data => scan.data.as_ref().map(|kind| kind.total),
+            BlockKind::Parity => scan.parity.as_ref().map(|kind| kind.total),
         };
         if existing_total.is_some_and(|existing_total| existing_total != block.total) {
             let existing_total = existing_total.expect("checked above");
@@ -456,6 +758,7 @@ fn scan_directory(path: &Path) -> Result<DirectoryScan> {
         let target = match block.kind {
             BlockKind::Metadata => &mut scan.metadata,
             BlockKind::Data => &mut scan.data,
+            BlockKind::Parity => &mut scan.parity,
         };
         if target.is_none() {
             *target = Some(KindScan {
@@ -502,6 +805,17 @@ fn block_stats(kind: Option<&KindScan>) -> BlockStats {
         missing: Some(kind.seen.missing()),
         missing_ranges,
         more_missing_ranges,
+    }
+}
+
+fn empty_block_stats() -> BlockStats {
+    BlockStats {
+        total: Some(0),
+        present: 0,
+        duplicates: 0,
+        missing: Some(0),
+        missing_ranges: Vec::new(),
+        more_missing_ranges: false,
     }
 }
 
@@ -599,7 +913,7 @@ fn expected_data_len(metadata: &Metadata, sequence: u64) -> Result<usize> {
     let offset = sequence
         .checked_mul(BLOCK_BYTES as u64)
         .ok_or_else(|| D2fError::InvalidDataset("data block offset overflow".to_owned()))?;
-    Ok((metadata.original_size - offset).min(BLOCK_BYTES as u64) as usize)
+    Ok((metadata.stored_size - offset).min(BLOCK_BYTES as u64) as usize)
 }
 
 pub fn inspect_dir(path: &Path) -> Result<Inspection> {
@@ -624,8 +938,11 @@ pub fn inspect_dir(path: &Path) -> Result<Inspection> {
     }
     let metadata_blocks = block_stats(scan.metadata.as_ref());
     let mut data_blocks = block_stats(scan.data.as_ref());
+    let mut parity_block_stats = block_stats(scan.parity.as_ref());
     let mut original_name = None;
     let mut original_size = None;
+    let mut stored_size = None;
+    let mut codec = None;
     let metadata_is_complete = scan
         .metadata
         .as_ref()
@@ -636,14 +953,16 @@ pub fn inspect_dir(path: &Path) -> Result<Inspection> {
             Ok(metadata) => {
                 original_name = Some(metadata.filename.clone());
                 original_size = Some(metadata.original_size);
+                stored_size = Some(metadata.stored_size);
+                codec = Some(metadata.codec);
                 if let Some(data) = scan.data.as_ref() {
                     if data.total != metadata.data_blocks {
                         issues.push(format!(
                             "data filenames declare {} blocks, metadata declares {}",
                             data.total, metadata.data_blocks
                         ));
-                    } else if let Err(error) = validate_data_layout(path, &id, &metadata) {
-                        issues.push(error.to_string());
+                    } else {
+                        data_blocks = block_stats(Some(data));
                     }
                 } else if metadata.data_blocks > 0 {
                     data_blocks = BlockStats {
@@ -669,6 +988,42 @@ pub fn inspect_dir(path: &Path) -> Result<Inspection> {
                         more_missing_ranges: false,
                     };
                 }
+                let expected_parity = match metadata.reed_solomon {
+                    Some(config) => parity_blocks(metadata.data_blocks, config).unwrap_or(0),
+                    None => 0,
+                };
+                if expected_parity == 0 {
+                    if let Some(parity) = scan.parity.as_ref() {
+                        issues.push(
+                            "parity blocks are present but metadata does not enable Reed-Solomon"
+                                .to_owned(),
+                        );
+                        parity_block_stats = block_stats(Some(parity));
+                    } else {
+                        parity_block_stats = empty_block_stats();
+                    }
+                } else if let Some(parity) = scan.parity.as_ref() {
+                    parity_block_stats = block_stats(Some(parity));
+                    if parity.total != expected_parity {
+                        issues.push(format!("parity filenames declare {} blocks; metadata requires {expected_parity}", parity.total));
+                    }
+                } else {
+                    parity_block_stats = BlockStats {
+                        total: Some(expected_parity),
+                        present: 0,
+                        duplicates: 0,
+                        missing: Some(expected_parity),
+                        missing_ranges: if expected_parity <= 1_000_000 {
+                            vec![(0, expected_parity - 1)]
+                        } else {
+                            vec![(0, 999_999)]
+                        },
+                        more_missing_ranges: expected_parity > 1_000_000,
+                    };
+                }
+                if let Err(error) = validate_data_layout(path, &id, &metadata) {
+                    issues.push(error.to_string());
+                }
             }
             Err(error) => issues.push(error.to_string()),
         }
@@ -692,15 +1047,35 @@ pub fn inspect_dir(path: &Path) -> Result<Inspection> {
             ));
         }
     }
-    if metadata_blocks.duplicates > 0 || data_blocks.duplicates > 0 {
+    if let Some(parity) = scan.parity.as_ref() {
+        if parity.seen.missing() > 0 {
+            issues.push(format!(
+                "missing {} of {} parity blocks",
+                parity.seen.missing(),
+                parity.total
+            ));
+        }
+    } else if parity_block_stats.total.unwrap_or(0) > 0 {
+        issues.push(format!(
+            "missing all {} parity blocks",
+            parity_block_stats.total.unwrap_or(0)
+        ));
+    }
+    if metadata_blocks.duplicates > 0
+        || data_blocks.duplicates > 0
+        || parity_block_stats.duplicates > 0
+    {
         issues.push("duplicate block sequence numbers are present".to_owned());
     }
     Ok(Inspection {
         dataset_id: id,
         metadata_blocks,
         data_blocks,
+        parity_blocks: parity_block_stats,
         original_name,
         original_size,
+        stored_size,
+        codec,
         unrelated_entries: scan.unrelated_entries,
         issues,
     })
@@ -725,28 +1100,51 @@ fn validate_data_layout(path: &Path, id: &str, metadata: &Metadata) -> Result<()
                 block.id
             )));
         }
-        if block.kind != BlockKind::Data {
-            continue;
-        }
         if !regular_zero_file(&entry.path())? {
             return Err(D2fError::InvalidDataset(format!(
                 "encoded entry {:?} is not a regular 0 B file",
                 name
             )));
         }
-        if block.total != metadata.data_blocks {
-            return Err(D2fError::InvalidDataset(format!(
-                "data filename total {} does not match metadata count {}",
-                block.total, metadata.data_blocks
-            )));
-        }
-        let expected = expected_data_len(metadata, block.sequence)?;
-        if block.payload.len() != expected {
-            return Err(D2fError::InvalidDataset(format!(
-                "data block {} has {} bytes; expected {expected}",
-                block.sequence,
-                block.payload.len()
-            )));
+        match block.kind {
+            BlockKind::Metadata => continue,
+            BlockKind::Data => {
+                if block.total != metadata.data_blocks {
+                    return Err(D2fError::InvalidDataset(format!(
+                        "data filename total {} does not match metadata count {}",
+                        block.total, metadata.data_blocks
+                    )));
+                }
+                let expected = expected_data_len(metadata, block.sequence)?;
+                if block.payload.len() != expected {
+                    return Err(D2fError::InvalidDataset(format!(
+                        "data block {} has {} bytes; expected {expected}",
+                        block.sequence,
+                        block.payload.len()
+                    )));
+                }
+            }
+            BlockKind::Parity => {
+                let config = metadata.reed_solomon.ok_or_else(|| {
+                    D2fError::InvalidDataset(
+                        "parity filename exists without Reed-Solomon metadata".to_owned(),
+                    )
+                })?;
+                let expected_total = parity_blocks(metadata.data_blocks, config)?;
+                if block.total != expected_total {
+                    return Err(D2fError::InvalidDataset(format!(
+                        "parity filename total {} does not match metadata count {expected_total}",
+                        block.total
+                    )));
+                }
+                if block.payload.len() != BLOCK_BYTES {
+                    return Err(D2fError::InvalidDataset(format!(
+                        "parity block {} has {} bytes; expected {BLOCK_BYTES}",
+                        block.sequence,
+                        block.payload.len()
+                    )));
+                }
+            }
         }
     }
     Ok(())
@@ -755,19 +1153,16 @@ fn validate_data_layout(path: &Path, id: &str, metadata: &Metadata) -> Result<()
 pub fn decode_dir(input_dir: &Path, output_path: &Path) -> Result<DecodeSummary> {
     let started = Instant::now();
     let inspection = inspect_dir(input_dir)?;
-    if !inspection.is_complete() {
-        let detail = if inspection.issues.is_empty() {
-            "dataset is incomplete".to_owned()
-        } else {
-            inspection.issues.join("; ")
-        };
-        return Err(D2fError::InvalidDataset(detail));
-    }
-    let id = &inspection.dataset_id;
     let metadata_total = inspection
         .metadata_blocks
         .total
         .ok_or_else(|| D2fError::InvalidDataset("metadata total is unknown".to_owned()))?;
+    if inspection.metadata_blocks.missing != Some(0) || inspection.metadata_blocks.duplicates != 0 {
+        return Err(D2fError::InvalidDataset(
+            "metadata blocks are missing or duplicated".to_owned(),
+        ));
+    }
+    let id = &inspection.dataset_id;
     let metadata = load_metadata(input_dir, id, metadata_total)?;
     let data_total = inspection.data_blocks.total.unwrap_or(0);
     if data_total != metadata.data_blocks {
@@ -775,6 +1170,54 @@ pub fn decode_dir(input_dir: &Path, output_path: &Path) -> Result<DecodeSummary>
             "data total {data_total} does not match metadata count {}",
             metadata.data_blocks
         )));
+    }
+    let expected_parity = match metadata.reed_solomon {
+        Some(config) => parity_blocks(metadata.data_blocks, config)?,
+        None => 0,
+    };
+    if inspection.parity_blocks.total.unwrap_or(0) != expected_parity {
+        return Err(D2fError::InvalidDataset(
+            "parity total does not match metadata".to_owned(),
+        ));
+    }
+    let hard_issues = inspection
+        .issues
+        .iter()
+        .filter(|issue| !issue.starts_with("missing "))
+        .cloned()
+        .collect::<Vec<_>>();
+    if !hard_issues.is_empty()
+        || inspection.data_blocks.duplicates > 0
+        || inspection.parity_blocks.duplicates > 0
+    {
+        let detail = if hard_issues.is_empty() {
+            "duplicate block sequence numbers are present".to_owned()
+        } else {
+            hard_issues.join("; ")
+        };
+        return Err(D2fError::InvalidDataset(detail));
+    }
+    if metadata.reed_solomon.is_none() && inspection.data_blocks.missing.unwrap_or(0) > 0 {
+        return Err(D2fError::InvalidDataset(format!(
+            "missing {} of {} data blocks",
+            inspection.data_blocks.missing.unwrap_or(0),
+            metadata.data_blocks
+        )));
+    }
+    if metadata.reed_solomon.is_some() {
+        preflight_recoverability(input_dir, id, &metadata)?;
+    }
+    if metadata.reed_solomon.is_some() {
+        #[cfg(not(feature = "parity"))]
+        return Err(D2fError::Unsupported(
+            "this data set needs Reed-Solomon; rebuild with --features parity".to_owned(),
+        ));
+    }
+    if metadata.codec == 1 {
+        #[cfg(not(feature = "compression"))]
+        return Err(D2fError::Unsupported(
+            "this data set uses zstd; rebuild with --features compression".to_owned(),
+        ));
     }
     let output_name = output_path
         .file_name()
@@ -816,18 +1259,48 @@ pub fn decode_dir(input_dir: &Path, output_path: &Path) -> Result<DecodeSummary>
         }
     }
 
-    let mut temporary = NamedTempFile::new_in(parent).map_err(|error| {
+    let mut stored = NamedTempFile::new_in(parent).map_err(|error| {
         io_error(
-            format!("cannot create temporary output in {}", parent.display()),
+            format!(
+                "cannot create temporary stored file in {}",
+                parent.display()
+            ),
             error,
         )
     })?;
-    temporary
-        .as_file_mut()
-        .set_len(metadata.original_size)
-        .map_err(|error| io_error("cannot size temporary output", error))?;
-    write_data_to_temporary(input_dir, id, &metadata, &mut temporary)?;
-    let (actual_size, actual_hash) = hash_open_file(temporary.as_file_mut())?;
+    write_data_to_temporary(input_dir, id, &metadata, &mut stored)?;
+    let (stored_actual_size, stored_actual_hash) = hash_open_file(stored.as_file_mut())?;
+    if stored_actual_size != metadata.stored_size
+        || metadata
+            .stored_hash
+            .is_some_and(|expected| expected != stored_actual_hash)
+    {
+        return Err(D2fError::Integrity(
+            "stored bytes do not match the recorded size and digest".to_owned(),
+        ));
+    }
+    let mut temporary = if metadata.codec == 1 {
+        #[cfg(feature = "compression")]
+        {
+            let mut output = NamedTempFile::new_in(parent).map_err(|error| {
+                io_error(
+                    format!("cannot create temporary output in {}", parent.display()),
+                    error,
+                )
+            })?;
+            decompress_stored(&mut stored, &mut output, metadata.original_size)?;
+            output
+        }
+        #[cfg(not(feature = "compression"))]
+        unreachable!("compression feature was checked above")
+    } else {
+        stored
+    };
+    let (actual_size, actual_hash) = if metadata.codec == 0 {
+        (stored_actual_size, stored_actual_hash)
+    } else {
+        hash_open_file(temporary.as_file_mut())?
+    };
     if actual_size != metadata.original_size || actual_hash != metadata.content_hash {
         return Err(D2fError::Integrity(format!(
             "reconstructed output has {actual_size} bytes; expected {} bytes and the recorded BLAKE3 digest",
@@ -865,7 +1338,18 @@ fn write_data_to_temporary(
     temporary: &mut NamedTempFile,
 ) -> Result<()> {
     let input_dir = checked_directory(input_dir)?;
-    let mut seen = Bitmap::new(metadata.data_blocks)?;
+    let mut seen_data = Bitmap::new(metadata.data_blocks)?;
+    let parity_total = match metadata.reed_solomon {
+        Some(config) => parity_blocks(metadata.data_blocks, config)?,
+        None => 0,
+    };
+    let mut seen_parity = Bitmap::new(parity_total)?;
+    let mut parity_spool = if parity_total > 0 {
+        let file = tempfile().map_err(|error| io_error("cannot create parity spool", error))?;
+        Some(file)
+    } else {
+        None
+    };
     let entries = fs::read_dir(&input_dir)
         .map_err(|error| io_error(format!("cannot read {}", input_dir.display()), error))?;
     for entry in entries {
@@ -884,7 +1368,7 @@ fn write_data_to_temporary(
                 block.id
             )));
         }
-        if block.kind != BlockKind::Data {
+        if block.kind == BlockKind::Metadata {
             continue;
         }
         if !regular_zero_file(&entry.path())? {
@@ -893,44 +1377,295 @@ fn write_data_to_temporary(
                 name
             )));
         }
-        if block.total != metadata.data_blocks {
-            return Err(D2fError::InvalidDataset(format!(
-                "data filename total {} does not match metadata count {}",
-                block.total, metadata.data_blocks
-            )));
+        match block.kind {
+            BlockKind::Metadata => unreachable!(),
+            BlockKind::Data => {
+                if block.total != metadata.data_blocks {
+                    return Err(D2fError::InvalidDataset(format!(
+                        "data filename total {} does not match metadata count {}",
+                        block.total, metadata.data_blocks
+                    )));
+                }
+                let expected_len = expected_data_len(metadata, block.sequence)?;
+                if block.payload.len() != expected_len {
+                    return Err(D2fError::InvalidDataset(format!(
+                        "data block {} has {} bytes; expected {expected_len}",
+                        block.sequence,
+                        block.payload.len()
+                    )));
+                }
+                if !seen_data.mark(block.sequence)? {
+                    return Err(D2fError::Conflict(format!(
+                        "duplicate data sequence {}",
+                        block.sequence
+                    )));
+                }
+                let offset = block
+                    .sequence
+                    .checked_mul(BLOCK_BYTES as u64)
+                    .ok_or_else(|| {
+                        D2fError::InvalidDataset("data block offset overflow".to_owned())
+                    })?;
+                temporary
+                    .as_file_mut()
+                    .seek(SeekFrom::Start(offset))
+                    .map_err(|error| io_error("cannot seek temporary stored file", error))?;
+                temporary
+                    .as_file_mut()
+                    .write_all(&block.payload)
+                    .map_err(|error| io_error("cannot write stored data block", error))?;
+            }
+            BlockKind::Parity => {
+                if block.total != parity_total || parity_total == 0 {
+                    return Err(D2fError::InvalidDataset(
+                        "parity total does not match metadata".to_owned(),
+                    ));
+                }
+                if block.payload.len() != BLOCK_BYTES {
+                    return Err(D2fError::InvalidDataset(format!(
+                        "parity block {} has {} bytes; expected {BLOCK_BYTES}",
+                        block.sequence,
+                        block.payload.len()
+                    )));
+                }
+                if !seen_parity.mark(block.sequence)? {
+                    return Err(D2fError::Conflict(format!(
+                        "duplicate parity sequence {}",
+                        block.sequence
+                    )));
+                }
+                let offset = block
+                    .sequence
+                    .checked_mul(BLOCK_BYTES as u64)
+                    .ok_or_else(|| {
+                        D2fError::InvalidDataset("parity block offset overflow".to_owned())
+                    })?;
+                let spool = parity_spool
+                    .as_mut()
+                    .expect("positive parity total has spool");
+                spool
+                    .seek(SeekFrom::Start(offset))
+                    .map_err(|error| io_error("cannot seek parity spool", error))?;
+                spool
+                    .write_all(&block.payload)
+                    .map_err(|error| io_error("cannot write parity spool", error))?;
+            }
         }
-        let expected_len = expected_data_len(metadata, block.sequence)?;
-        if block.payload.len() != expected_len {
-            return Err(D2fError::InvalidDataset(format!(
-                "data block {} has {} bytes; expected {expected_len}",
-                block.sequence,
-                block.payload.len()
-            )));
-        }
-        if !seen.mark(block.sequence)? {
-            return Err(D2fError::Conflict(format!(
-                "duplicate data sequence {}",
-                block.sequence
-            )));
-        }
-        let offset = block
-            .sequence
-            .checked_mul(BLOCK_BYTES as u64)
-            .ok_or_else(|| D2fError::InvalidDataset("data block offset overflow".to_owned()))?;
-        temporary
-            .as_file_mut()
-            .seek(SeekFrom::Start(offset))
-            .map_err(|error| io_error("cannot seek temporary output", error))?;
-        temporary
-            .as_file_mut()
-            .write_all(&block.payload)
-            .map_err(|error| io_error("cannot write reconstructed data block", error))?;
     }
-    if seen.missing() != 0 {
+    if let Some(config) = metadata.reed_solomon {
+        #[cfg(feature = "parity")]
+        {
+            let k = usize::from(config.data_shards);
+            let m = usize::from(config.parity_shards);
+            let codec =
+                reed_solomon_erasure::galois_8::ReedSolomon::new(k, m).map_err(|error| {
+                    D2fError::InvalidDataset(format!("invalid Reed-Solomon parameters: {error}"))
+                })?;
+            let stripes = metadata.data_blocks.div_ceil(k as u64);
+            for stripe in 0..stripes {
+                let mut shards: Vec<Option<Vec<u8>>> = vec![None; k + m];
+                let mut observed_parity = vec![None; m];
+                for slot in 0..k {
+                    let sequence = stripe * k as u64 + slot as u64;
+                    if sequence >= metadata.data_blocks {
+                        shards[slot] = Some(vec![0_u8; BLOCK_BYTES]);
+                    } else if seen_data.contains(sequence) {
+                        let offset = sequence * BLOCK_BYTES as u64;
+                        let length = expected_data_len(metadata, sequence)?;
+                        let mut bytes = vec![0_u8; BLOCK_BYTES];
+                        temporary
+                            .as_file_mut()
+                            .seek(SeekFrom::Start(offset))
+                            .map_err(|error| io_error("cannot seek stored shard", error))?;
+                        temporary
+                            .as_file_mut()
+                            .read_exact(&mut bytes[..length])
+                            .map_err(|error| io_error("cannot read stored shard", error))?;
+                        shards[slot] = Some(bytes);
+                    }
+                }
+                for parity_index in 0..m {
+                    let sequence = stripe * m as u64 + parity_index as u64;
+                    if seen_parity.contains(sequence) {
+                        let mut bytes = vec![0_u8; BLOCK_BYTES];
+                        let spool = parity_spool.as_mut().expect("parity shards have a spool");
+                        spool
+                            .seek(SeekFrom::Start(sequence * BLOCK_BYTES as u64))
+                            .map_err(|error| io_error("cannot seek parity shard", error))?;
+                        spool
+                            .read_exact(&mut bytes)
+                            .map_err(|error| io_error("cannot read parity shard", error))?;
+                        observed_parity[parity_index] = Some(bytes.clone());
+                        shards[k + parity_index] = Some(bytes);
+                    }
+                }
+                let erased = shards.iter().filter(|shard| shard.is_none()).count();
+                if erased > m {
+                    return Err(D2fError::InvalidDataset(format!(
+                        "stripe {stripe} has {erased} missing shards, exceeding parity capacity {m}"
+                    )));
+                }
+                codec.reconstruct(&mut shards).map_err(|error| {
+                    D2fError::Integrity(format!("cannot reconstruct stripe {stripe}: {error}"))
+                })?;
+                let mut complete = shards
+                    .into_iter()
+                    .map(|shard| shard.expect("reconstruct filled missing shard"))
+                    .collect::<Vec<_>>();
+                codec.encode(&mut complete).map_err(|error| {
+                    D2fError::Integrity(format!(
+                        "cannot verify parity for stripe {stripe}: {error}"
+                    ))
+                })?;
+                for parity_index in 0..m {
+                    if let Some(observed) = &observed_parity[parity_index] {
+                        if observed != &complete[k + parity_index] {
+                            return Err(D2fError::Integrity(format!(
+                                "parity block {} does not match its data stripe",
+                                stripe * m as u64 + parity_index as u64
+                            )));
+                        }
+                    }
+                }
+                for slot in 0..k {
+                    let sequence = stripe * k as u64 + slot as u64;
+                    if sequence >= metadata.data_blocks {
+                        continue;
+                    }
+                    let length = expected_data_len(metadata, sequence)?;
+                    if length < BLOCK_BYTES
+                        && complete[slot][length..].iter().any(|byte| *byte != 0)
+                    {
+                        return Err(D2fError::Integrity(format!(
+                            "final data shard {sequence} has nonzero padding"
+                        )));
+                    }
+                    if !seen_data.contains(sequence) {
+                        temporary
+                            .as_file_mut()
+                            .seek(SeekFrom::Start(sequence * BLOCK_BYTES as u64))
+                            .map_err(|error| {
+                                io_error("cannot seek reconstructed data shard", error)
+                            })?;
+                        temporary
+                            .as_file_mut()
+                            .write_all(&complete[slot][..length])
+                            .map_err(|error| {
+                                io_error("cannot write reconstructed data shard", error)
+                            })?;
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "parity"))]
+        {
+            let _ = config;
+            return Err(D2fError::Unsupported(
+                "Reed-Solomon parity is unavailable; rebuild with --features parity".to_owned(),
+            ));
+        }
+    } else if seen_data.missing() != 0 {
         return Err(D2fError::InvalidDataset(format!(
             "missing {} of {} data blocks",
-            seen.missing(),
+            seen_data.missing(),
             metadata.data_blocks
+        )));
+    }
+    Ok(())
+}
+
+fn preflight_recoverability(input_dir: &Path, id: &str, metadata: &Metadata) -> Result<()> {
+    let Some(config) = metadata.reed_solomon else {
+        return Ok(());
+    };
+    let scan = scan_directory(input_dir)?;
+    if scan.id.as_deref() != Some(id) {
+        return Err(D2fError::Conflict(
+            "data set changed during recovery preflight".to_owned(),
+        ));
+    }
+    let data = scan.data.as_ref();
+    let parity = scan.parity.as_ref();
+    let k = u64::from(config.data_shards);
+    let m = u64::from(config.parity_shards);
+    let stripes = metadata.data_blocks.div_ceil(k);
+    for stripe in 0..stripes {
+        let first_data = stripe * k;
+        let required_data = (metadata.data_blocks - first_data).min(k);
+        let mut present = 0_u64;
+        for offset in 0..required_data {
+            present += u64::from(data.is_some_and(|kind| kind.seen.contains(first_data + offset)));
+        }
+        let first_parity = stripe * m;
+        for offset in 0..m {
+            present +=
+                u64::from(parity.is_some_and(|kind| kind.seen.contains(first_parity + offset)));
+        }
+        if present < required_data {
+            return Err(D2fError::InvalidDataset(format!(
+                "stripe {stripe} has {} observed D/P shards for {required_data} required data shards, exceeding parity capacity {}",
+                present, config.parity_shards
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "compression")]
+fn decompress_stored(
+    stored: &mut NamedTempFile,
+    output: &mut NamedTempFile,
+    expected_size: u64,
+) -> Result<()> {
+    stored
+        .as_file_mut()
+        .flush()
+        .map_err(|error| io_error("cannot flush compressed input", error))?;
+    let file = stored
+        .reopen()
+        .map_err(|error| io_error("cannot reopen compressed input", error))?;
+    let reader = BufReader::new(file);
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(reader)
+        .map_err(|error| D2fError::Integrity(format!("invalid zstd frame: {error}")))?;
+    decoder
+        .window_log_max(27)
+        .map_err(|error| D2fError::Integrity(format!("cannot set zstd window limit: {error}")))?;
+    let mut decoder = decoder.single_frame();
+    let mut total = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = decoder
+            .read(&mut buffer)
+            .map_err(|error| D2fError::Integrity(format!("zstd decompression failed: {error}")))?;
+        if read == 0 {
+            break;
+        }
+        total = total
+            .checked_add(read as u64)
+            .ok_or_else(|| D2fError::Integrity("decompressed size overflow".to_owned()))?;
+        if total > expected_size {
+            return Err(D2fError::Integrity(format!(
+                "zstd output exceeds recorded size {expected_size}"
+            )));
+        }
+        output
+            .as_file_mut()
+            .write_all(&buffer[..read])
+            .map_err(|error| io_error("cannot write decompressed output", error))?;
+    }
+    let mut trailing = decoder.finish();
+    if !trailing
+        .fill_buf()
+        .map_err(|error| io_error("cannot check zstd trailing bytes", error))?
+        .is_empty()
+    {
+        return Err(D2fError::Integrity(
+            "zstd stream has trailing bytes or an extra frame".to_owned(),
+        ));
+    }
+    if total != expected_size {
+        return Err(D2fError::Integrity(format!(
+            "zstd output has {total} bytes; expected {expected_size}"
         )));
     }
     Ok(())

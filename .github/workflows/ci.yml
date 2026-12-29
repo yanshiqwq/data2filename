@@ -29,6 +29,12 @@ jobs:
         run: cargo build --locked --all-targets
       - name: Test library and CLI
         run: cargo test --locked --all-targets
+      - name: Check optional codecs
+        run: cargo check --locked --all-targets --features extensions
+      - name: Build optional codecs
+        run: cargo build --locked --all-targets --features extensions
+      - name: Test optional codecs and CLI
+        run: cargo test --locked --all-targets --features extensions
   msrv:
     runs-on: ubuntu-latest
     steps:
@@ -39,3 +45,5 @@ jobs:
         run: cargo check --locked --all-targets
       - name: Test minimum supported Rust
         run: cargo test --locked --all-targets
+      - name: Test optional codecs on minimum Rust
+        run: cargo test --locked --all-targets --features extensions
