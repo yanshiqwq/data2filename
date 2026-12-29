@@ -119,6 +119,8 @@ struct KindScan {
     duplicates: u64,
 }
 
+const SMALL_DECODE_BUFFER_LIMIT: u64 = 2 * 1024 * 1024;
+
 #[derive(Debug)]
 struct DirectoryScan {
     id: Option<String>,
@@ -126,6 +128,8 @@ struct DirectoryScan {
     metadata_payloads: Option<Vec<Option<Vec<u8>>>>,
     data: Option<KindScan>,
     data_last_payload_len: Option<usize>,
+    cache_small_data: bool,
+    data_buffer: Option<Vec<u8>>,
     parity: Option<KindScan>,
     issues: Vec<String>,
     omitted_issues: u64,
@@ -687,7 +691,7 @@ fn write_encoded_files(
     Ok(())
 }
 
-fn scan_directory(path: &Path) -> Result<DirectoryScan> {
+fn scan_directory(path: &Path, cache_small_data: bool) -> Result<DirectoryScan> {
     let path = checked_directory(path)?;
     let mut scan = DirectoryScan {
         id: None,
@@ -695,6 +699,8 @@ fn scan_directory(path: &Path) -> Result<DirectoryScan> {
         metadata_payloads: None,
         data: None,
         data_last_payload_len: None,
+        cache_small_data,
+        data_buffer: None,
         parity: None,
         issues: Vec::new(),
         omitted_issues: 0,
@@ -820,8 +826,60 @@ fn scan_directory(path: &Path) -> Result<DirectoryScan> {
                 if fresh && block.sequence + 1 == block.total {
                     scan.data_last_payload_len = Some(payload_len);
                 }
+                if fresh && scan.cache_small_data {
+                    let mut should_copy = true;
+                    if scan.data_buffer.is_none() {
+                        let capacity =
+                            block
+                                .total
+                                .checked_mul(BLOCK_BYTES as u64)
+                                .filter(|capacity| {
+                                    *capacity <= SMALL_DECODE_BUFFER_LIMIT + BLOCK_BYTES as u64 - 1
+                                });
+                        match capacity.and_then(|capacity| usize::try_from(capacity).ok()) {
+                            Some(capacity) => {
+                                let mut buffer = Vec::new();
+                                if buffer.try_reserve_exact(capacity).is_err() {
+                                    scan.cache_small_data = false;
+                                    should_copy = false;
+                                } else {
+                                    buffer.resize(capacity, 0);
+                                    scan.data_buffer = Some(buffer);
+                                }
+                            }
+                            None => {
+                                scan.cache_small_data = false;
+                                should_copy = false;
+                            }
+                        }
+                    }
+                    if should_copy {
+                        let offset = block.sequence.checked_mul(BLOCK_BYTES as u64);
+                        let bounds = offset
+                            .and_then(|offset| usize::try_from(offset).ok())
+                            .and_then(|offset| {
+                                offset.checked_add(payload_len).map(|end| (offset, end))
+                            });
+                        if let Some((offset, end)) = bounds.filter(|(_, end)| {
+                            scan.data_buffer
+                                .as_ref()
+                                .is_some_and(|buffer| *end <= buffer.len())
+                        }) {
+                            scan.data_buffer
+                                .as_mut()
+                                .expect("small data buffer initialized")
+                                [offset..end]
+                                .copy_from_slice(&block.payload);
+                        } else {
+                            scan.cache_small_data = false;
+                            scan.data_buffer = None;
+                        }
+                    }
+                }
             }
             BlockKind::Parity => {
+                scan.cache_small_data = false;
+                scan.data_buffer = None;
                 if payload_len != BLOCK_BYTES {
                     push_scan_issue(
                         &mut scan,
@@ -950,8 +1008,41 @@ fn expected_data_len(metadata: &Metadata, sequence: u64) -> Result<usize> {
     Ok((metadata.stored_size - offset).min(BLOCK_BYTES as u64) as usize)
 }
 
+fn take_small_stored_buffer(
+    scan: &mut DirectoryScan,
+    metadata: &Metadata,
+) -> Result<Option<Vec<u8>>> {
+    if metadata.reed_solomon.is_some() || metadata.stored_size > SMALL_DECODE_BUFFER_LIMIT {
+        return Ok(None);
+    }
+    let Some(mut buffer) = scan.data_buffer.take() else {
+        return Ok(None);
+    };
+    let capacity = metadata
+        .data_blocks
+        .checked_mul(BLOCK_BYTES as u64)
+        .ok_or_else(|| D2fError::InvalidDataset("data buffer size overflow".to_owned()))?;
+    if buffer.len() as u64 != capacity
+        || capacity > SMALL_DECODE_BUFFER_LIMIT + BLOCK_BYTES as u64 - 1
+    {
+        return Err(D2fError::InvalidDataset(
+            "small data buffer does not match metadata block count".to_owned(),
+        ));
+    }
+    let size = usize::try_from(metadata.stored_size)
+        .map_err(|_| D2fError::InvalidDataset("stored size is too large".to_owned()))?;
+    if size > buffer.len() {
+        return Err(D2fError::InvalidDataset(format!(
+            "stored size {size} exceeds the {} byte data buffer",
+            buffer.len()
+        )));
+    }
+    buffer.truncate(size);
+    Ok(Some(buffer))
+}
+
 pub fn inspect_dir(path: &Path) -> Result<Inspection> {
-    let scan = scan_directory(path)?;
+    let scan = scan_directory(path, false)?;
     let (inspection, _) = inspection_from_scan(&scan)?;
     Ok(inspection)
 }
@@ -989,9 +1080,8 @@ fn inspection_from_scan(scan: &DirectoryScan) -> Result<(Inspection, Option<Meta
         .is_some_and(|kind| kind.seen.missing() == 0 && kind.duplicates == 0);
     if metadata_is_complete {
         let kind = scan.metadata.as_ref().expect("checked above");
-        match load_metadata(&scan, &id, kind.total) {
+        match load_metadata(scan, &id, kind.total) {
             Ok(metadata) => {
-                parsed_metadata = Some(metadata.clone());
                 original_name = Some(metadata.filename.clone());
                 original_size = Some(metadata.original_size);
                 stored_size = Some(metadata.stored_size);
@@ -1004,6 +1094,16 @@ fn inspection_from_scan(scan: &DirectoryScan) -> Result<(Inspection, Option<Meta
                         ));
                     } else {
                         data_blocks = block_stats(Some(data));
+                        if metadata.data_blocks > 0 && data.seen.contains(metadata.data_blocks - 1)
+                        {
+                            let expected = expected_data_len(&metadata, metadata.data_blocks - 1)?;
+                            if scan.data_last_payload_len != Some(expected) {
+                                issues.push(format!(
+                                    "last data block has {} bytes; expected {expected}",
+                                    scan.data_last_payload_len.unwrap_or(0)
+                                ));
+                            }
+                        }
                     }
                 } else if metadata.data_blocks > 0 {
                     data_blocks = BlockStats {
@@ -1062,9 +1162,7 @@ fn inspection_from_scan(scan: &DirectoryScan) -> Result<(Inspection, Option<Meta
                         more_missing_ranges: expected_parity > 1_000_000,
                     };
                 }
-                if let Err(error) = validate_data_layout(&scan, &metadata) {
-                    issues.push(error.to_string());
-                }
+                parsed_metadata = Some(metadata);
             }
             Err(error) => issues.push(error.to_string()),
         }
@@ -1125,49 +1223,10 @@ fn inspection_from_scan(scan: &DirectoryScan) -> Result<(Inspection, Option<Meta
     ))
 }
 
-fn validate_data_layout(scan: &DirectoryScan, metadata: &Metadata) -> Result<()> {
-    if let Some(data) = scan.data.as_ref() {
-        if data.total != metadata.data_blocks {
-            return Err(D2fError::InvalidDataset(format!(
-                "data filename total {} does not match metadata count {}",
-                data.total, metadata.data_blocks
-            )));
-        }
-        if metadata.data_blocks > 0 && data.seen.contains(metadata.data_blocks - 1) {
-            let expected = expected_data_len(metadata, metadata.data_blocks - 1)?;
-            if scan.data_last_payload_len != Some(expected) {
-                return Err(D2fError::InvalidDataset(format!(
-                    "last data block has {} bytes; expected {expected}",
-                    scan.data_last_payload_len.unwrap_or(0)
-                )));
-            }
-        }
-    }
-    if let Some(parity) = scan.parity.as_ref() {
-        let config = metadata.reed_solomon.ok_or_else(|| {
-            D2fError::InvalidDataset(
-                "parity filename exists without Reed-Solomon metadata".to_owned(),
-            )
-        })?;
-        let expected_total = parity_blocks(metadata.data_blocks, config)?;
-        if parity.total != expected_total {
-            return Err(D2fError::InvalidDataset(format!(
-                "parity filename total {} does not match metadata count {expected_total}",
-                parity.total
-            )));
-        }
-    }
-    Ok(())
-}
-
 pub fn decode_dir(input_dir: &Path, output_path: &Path) -> Result<DecodeSummary> {
     let started = Instant::now();
-    let scan = scan_directory(input_dir)?;
+    let mut scan = scan_directory(input_dir, true)?;
     let (inspection, parsed_metadata) = inspection_from_scan(&scan)?;
-    let _metadata_total = inspection
-        .metadata_blocks
-        .total
-        .ok_or_else(|| D2fError::InvalidDataset("metadata total is unknown".to_owned()))?;
     if inspection.metadata_blocks.missing != Some(0) || inspection.metadata_blocks.duplicates != 0 {
         return Err(D2fError::InvalidDataset(
             "metadata blocks are missing or duplicated".to_owned(),
@@ -1238,6 +1297,8 @@ pub fn decode_dir(input_dir: &Path, output_path: &Path) -> Result<DecodeSummary>
             "this data set uses zstd; rebuild with --features compression".to_owned(),
         ));
     }
+    let small_stored_buffer = take_small_stored_buffer(&mut scan, &metadata)?;
+    drop(scan);
     let output_name = output_path
         .file_name()
         .ok_or_else(|| D2fError::InvalidInput("output path must include a filename".to_owned()))?;
@@ -1287,7 +1348,14 @@ pub fn decode_dir(input_dir: &Path, output_path: &Path) -> Result<DecodeSummary>
             error,
         )
     })?;
-    write_data_to_temporary(input_dir, id, &metadata, &mut stored)?;
+    if let Some(bytes) = small_stored_buffer {
+        stored
+            .as_file_mut()
+            .write_all(&bytes)
+            .map_err(|error| io_error("cannot write buffered stored data", error))?;
+    } else {
+        write_data_to_temporary(input_dir, id, &metadata, &mut stored)?;
+    }
     let (stored_actual_size, stored_actual_hash) = hash_open_file(stored.as_file_mut())?;
     if stored_actual_size != metadata.stored_size
         || metadata
