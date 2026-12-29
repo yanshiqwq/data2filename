@@ -5,6 +5,8 @@ Thumbs.db
 *.tmp
 *.cache
 target/
+__pycache__/
+*.py[cod]
 
 testfiles/
 releases/
